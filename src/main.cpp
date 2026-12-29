@@ -14,10 +14,14 @@ namespace {
 
 constexpr uint8_t kSdaPin = 6;
 constexpr uint8_t kSclPin = 7;
+constexpr uint8_t kCalibrationButtonPin = 10;
 constexpr uint32_t kSensorPollIntervalMs = 1000;
 constexpr uint32_t kSensorRetryIntervalMs = 5000;
 constexpr uint32_t kSensorWarmupMs = 60000;
 constexpr uint32_t kSensorStartupTimeoutMs = 15000;
+constexpr uint32_t kCalibrationButtonDebounceMs = 50;
+constexpr uint32_t kCalibrationButtonHoldMs = 3000;
+constexpr uint16_t kCo2CalibrationTargetPpm = 420;
 constexpr uint8_t kCustomSensorClusterAttributeFlags = esp_matter::ATTRIBUTE_FLAG_READABLE;
 
 // 0xFFF1 is the Matter Test Vendor ID. Replace it with the product owner's
@@ -46,6 +50,11 @@ MatterHumiditySensor humidityEndpoint;
 bool sensorStarted = false;
 uint32_t lastSensorPollMs = 0;
 uint32_t lastSensorRetryMs = 0;
+bool calibrationButtonRawPressed = false;
+bool calibrationButtonStablePressed = false;
+bool calibrationButtonTriggered = false;
+uint32_t calibrationButtonRawChangedMs = 0;
+uint32_t calibrationButtonPressedMs = 0;
 
 void halt(const char *reason) {
   Serial.println(reason);
@@ -292,11 +301,147 @@ void tryRecoverSensor() {
   }
 }
 
+void performCo2ForcedRecalibration() {
+  if (!sensorStarted) {
+    Serial.println("CO2 recalibration skipped because SEN66 measurement is not running.");
+    return;
+  }
+
+  Serial.printf("Stopping SEN66 measurement for CO2 recalibration to %u ppm.\r\n",
+                kCo2CalibrationTargetPpm);
+  sensorStarted = false;
+  const int16_t stopError = sen66.stopMeasurement();
+  if (stopError != 0) {
+    reportSensorError("stopMeasurement before CO2 recalibration", stopError);
+    tryRecoverSensor();
+    return;
+  }
+
+  uint16_t correction = 0;
+  const int16_t calibrationError =
+      sen66.performForcedCo2Recalibration(kCo2CalibrationTargetPpm, correction);
+  if (calibrationError != 0) {
+    reportSensorError("performForcedCo2Recalibration", calibrationError);
+  } else if (correction == 0xFFFF) {
+    Serial.println("SEN66 CO2 forced recalibration failed (sensor returned 0xFFFF).");
+  } else {
+    const int32_t correctionOffsetPpm = static_cast<int32_t>(correction) - 0x8000;
+    Serial.printf("SEN66 CO2 recalibration succeeded; applied correction offset: %ld ppm.\r\n",
+                  static_cast<long>(correctionOffsetPpm));
+  }
+
+  const int16_t startError = sen66.startContinuousMeasurement();
+  if (startError != 0) {
+    reportSensorError("startContinuousMeasurement after CO2 recalibration", startError);
+    lastSensorRetryMs = millis();
+    return;
+  }
+
+  sensorStarted = true;
+  lastSensorPollMs = millis();
+  Serial.println("SEN66 continuous measurement resumed.");
+}
+
+void initializeCalibrationButton() {
+  pinMode(kCalibrationButtonPin, INPUT_PULLUP);
+  const bool pressed = digitalRead(kCalibrationButtonPin) == LOW;
+  calibrationButtonRawPressed = pressed;
+  calibrationButtonStablePressed = pressed;
+  calibrationButtonTriggered = pressed;
+  calibrationButtonRawChangedMs = millis();
+  calibrationButtonPressedMs = calibrationButtonRawChangedMs;
+}
+
+void updateCalibrationButton() {
+  const uint32_t now = millis();
+  const bool rawPressed = digitalRead(kCalibrationButtonPin) == LOW;
+  if (rawPressed != calibrationButtonRawPressed) {
+    calibrationButtonRawPressed = rawPressed;
+    calibrationButtonRawChangedMs = now;
+  }
+
+  if (rawPressed != calibrationButtonStablePressed &&
+      now - calibrationButtonRawChangedMs >= kCalibrationButtonDebounceMs) {
+    calibrationButtonStablePressed = rawPressed;
+    if (calibrationButtonStablePressed) {
+      calibrationButtonPressedMs = now;
+      calibrationButtonTriggered = false;
+      Serial.println("CO2 recalibration button pressed; hold for 3 seconds to run.");
+    } else {
+      calibrationButtonTriggered = false;
+    }
+  }
+
+  if (calibrationButtonStablePressed && !calibrationButtonTriggered &&
+      now - calibrationButtonPressedMs >= kCalibrationButtonHoldMs) {
+    calibrationButtonTriggered = true;
+    Serial.println("CO2 recalibration requested. Ensure the sensor is in stable, known 420 ppm air.");
+    performCo2ForcedRecalibration();
+  }
+}
+
+void waitForMatterReady() {
+  constexpr uint32_t kMatterReadyTimeoutMs = 5 * 60 * 1000;
+  if (!Matter.isStackStarted()) {
+    halt("Matter stack is not running; commissioning codes are unavailable.");
+  }
+
+  if (!Matter.isDeviceCommissioned()) {
+    const String manualPairingCode = Matter.getManualPairingCode();
+    const String onboardingQRCodeUrl = Matter.getOnboardingQRCodeUrl();
+    if (manualPairingCode.isEmpty() || onboardingQRCodeUrl.isEmpty()) {
+      halt("Failed to generate Matter commissioning codes.");
+    }
+
+    Serial.println("Matter device is ready for commissioning over Thread.");
+    Serial.printf("Manual pairing code: %s\r\n", manualPairingCode.c_str());
+    Serial.printf("QR code URL: %s\r\n", onboardingQRCodeUrl.c_str());
+    Serial.println("Use a Matter controller app to scan the QR code or enter the manual code.");
+  } else {
+    Serial.println("Matter device is commissioned; waiting for its controller.");
+  }
+
+  const uint32_t startedAt = millis();
+  uint32_t lastStatusAt = 0;
+  while (true) {
+    const bool commissioned = Matter.isDeviceCommissioned();
+    const bool connected = Matter.isDeviceConnected();
+    const bool online = Matter.isOnline();
+    const uint32_t now = millis();
+
+    if (lastStatusAt == 0 || now - lastStatusAt >= 10000) {
+      Serial.printf("[Matter] commissioned=%s connected=%s controller=%s\r\n",
+                    commissioned ? "yes" : "no", connected ? "yes" : "no",
+                    online ? "connected" : "waiting");
+      lastStatusAt = now;
+    }
+    if (online) {
+      Serial.println("Matter controller connection is ready.");
+      return;
+    }
+    if (now - startedAt >= kMatterReadyTimeoutMs) {
+      break;
+    }
+    delay(200);
+  }
+
+  if (!Matter.isDeviceCommissioned()) {
+    Serial.println("Matter commissioning timed out; restarting for another attempt.");
+    delay(500);
+    ESP.restart();
+    halt("Matter restart failed after commissioning timeout.");
+  }
+  Serial.println("Matter device is commissioned but its controller is not connected yet; continuing.");
+}
+
 }  // namespace
 
 void setup() {
   Serial.begin(115200);
   delay(100);
+
+  Serial.println("Starting SEN66 Air Quality Sensor with Matter-over-Thread support.");
+  initializeCalibrationButton();
 
   Wire.begin(kSdaPin, kSclPin);
   Wire.setClock(100000);
@@ -337,7 +482,7 @@ void setup() {
   if (!Matter.isStackStarted()) {
     halt("Matter stack failed to start.");
   }
-  matterWaitUntilReady();
+  waitForMatterReady();
 
   publishReadings(initialReadings);
   lastSensorPollMs = millis();
@@ -345,6 +490,7 @@ void setup() {
 
 void loop() {
   matterRestartIfNoFabric();
+  updateCalibrationButton();
 
   const uint32_t now = millis();
   if (now - lastSensorPollMs >= kSensorPollIntervalMs) {

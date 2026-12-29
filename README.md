@@ -64,6 +64,21 @@ pins against the documentation for your exact sensor and breakout revision
 before applying power. Do not connect any pin marked NC unless the relevant
 hardware documentation specifically calls for it.
 
+### CO₂ recalibration button
+
+Connect a normally-open momentary button between GPIO10 and GND. The firmware
+uses the internal pull-up, so the button is active-low. After the sensor is
+running, hold the button for three seconds to run the SEN66's forced CO₂
+recalibration with a 420 ppm target. The firmware stops measurement, waits
+using the SEN66 library's required stop delay, performs the recalibration,
+reports the result to the serial monitor, and resumes continuous measurement.
+
+Only trigger recalibration when the sensor is exposed to stable air with a
+known CO₂ concentration of 420 ppm. Do not assume ordinary indoor or outdoor
+air is exactly at the target concentration; an incorrect reference will
+offset the sensor's readings. A returned `0xFFFF` is reported as a failed
+calibration.
+
 ## Matter endpoints and measurements
 
 This project does **not** implement an HTTP/REST API. It publishes readings
